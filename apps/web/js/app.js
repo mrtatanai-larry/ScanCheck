@@ -5891,6 +5891,7 @@ this.systems = [];
         const countSpan = document.getElementById('inboxSelectedCount');
         const selectAllCheckbox = document.getElementById('receivedPapersSelectAll');
         const footerScanBtnText = document.getElementById('scanReceivedPaperBtnText');
+        const footerRemoveBtnText = document.getElementById('removeReceivedPaperBtnText');
         const footerActions = document.getElementById('receivedPaperActions');
         const selectionSummary = document.getElementById('selectionSummary');
         const removeBtn = document.getElementById('removeReceivedPaperBtn');
@@ -5922,10 +5923,16 @@ this.systems = [];
             }
         }
 
-        // Disable remove button if multiple items are selected (only single removal supported via preview)
+        // Remove handles the whole selection, so it stays enabled for any count.
+        // Its label carries the count so the scope of the delete is never a guess.
+        if (footerRemoveBtnText) {
+            footerRemoveBtnText.textContent = count > 1 ? `Remove (${count})` : 'Remove';
+        }
         if (removeBtn) {
-            removeBtn.disabled = count > 1;
-            removeBtn.classList.toggle('opacity-50', count > 1);
+            removeBtn.disabled = false;
+            removeBtn.title = count > 0
+                ? `Delete ${count} selected paper${count === 1 ? '' : 's'}`
+                : 'Delete the paper shown in the preview';
         }
         
         if (selectAllCheckbox) {
@@ -5977,35 +5984,6 @@ this.systems = [];
         // Clear inbox selection and refresh to show "SCANNED" if some were already scanned
         this.selectedInboxPaperIds.clear();
         this.renderReceivedPapers();
-    }
-
-    async processPaper(paperId) {
-        const paper = this.receivedPapers.find(p => Number(p.id) === Number(paperId));
-        if (!paper) return;
-
-        this.selectedReceivedPaperId = paper.id;
-        this.selectedScanImage = this.getReceivedPaperImageUrl(paper);
-        
-        // Clear bulk queue and set single image
-        this.selectedScanImages = [{
-            id: paper.id,
-            name: paper.student_name || `Paper #${paper.id}`,
-            dataUrl: this.selectedScanImage,
-            status: 'ready',
-            sourceReceivedPaperId: paper.id
-        }];
-        
-        window.location.hash = '#/scan';
-        this.setScannerPreviewImage(this.selectedScanImage, paper.student_name);
-        this.renderBulkScanQueue();
-        this.updateScannerScanButtonState();
-        
-        // Pre-fill scanner metadata if available
-        setTimeout(() => {
-            if (document.getElementById('scannerStudentName')) document.getElementById('scannerStudentName').value = paper.student_name || '';
-            if (document.getElementById('scannerEntryType')) document.getElementById('scannerEntryType').value = paper.entry_type || '';
-            if (document.getElementById('scannerEquityGroup')) document.getElementById('scannerEquityGroup').value = paper.equity_group || 'None';
-        }, 500);
     }
 
     renderConnectedDevices() {
@@ -6128,11 +6106,10 @@ this.systems = [];
         const actions = document.getElementById('receivedPaperActions');
         if (actions) actions.classList.remove('d-none');
 
-        const removeBtn = document.getElementById('removeReceivedPaperBtn');
-        if (removeBtn) removeBtn.onclick = () => this.deleteReceivedPaper(id);
-
-        const scanBtn = document.getElementById('scanReceivedPaperBtn');
-        if (scanBtn) scanBtn.onclick = () => this.processPaper(id);
+        // Both footer buttons keep the static handlers declared in index4.html.
+        // Binding them per row here meant previewing a paper replaced the bulk
+        // scan handler with a single-paper one, so "Bulk Scan (N)" silently
+        // scanned one paper after any row click.
     }
 
     clearReceivedPaperPreview() {
@@ -6148,13 +6125,98 @@ this.systems = [];
         if (actions) actions.classList.add('d-none');
     }
 
-    async deleteReceivedPaper(id) {
-        if (!confirm('Are you sure you want to delete this paper?')) return;
+    // Above this many papers a plain yes/no prompt is too easy to fat-finger,
+    // so the user must type DELETE. Below it the ordinary prompt is fine.
+    async confirmBulkPaperDelete(count) {
+        if (count <= 10) {
+            const noun = count === 1 ? 'paper' : 'papers';
+            return window.confirm(`Delete ${count} ${noun}? This cannot be undone.`);
+        }
+
+        const modalEl = document.getElementById('confirmBulkDeleteModal');
+        const input = document.getElementById('confirmBulkDeleteInput');
+        const label = document.getElementById('confirmBulkDeleteCount');
+        const confirmBtn = document.getElementById('confirmBulkDeleteBtn');
+        const cancelBtn = document.getElementById('confirmBulkDeleteCancelBtn');
+        if (!modalEl || !input || !confirmBtn || !window.bootstrap) {
+            // Never silently skip a destructive confirmation.
+            return window.confirm(`Delete ${count} papers? This cannot be undone.`);
+        }
+
+        if (label) label.textContent = count;
+        input.value = '';
+        confirmBtn.disabled = true;
+
+        return new Promise((resolve) => {
+            const modal = window.bootstrap.Modal.getOrCreateInstance(modalEl);
+            const cleanup = () => {
+                input.removeEventListener('input', onInput);
+                confirmBtn.removeEventListener('click', onConfirm);
+                cancelBtn?.removeEventListener('click', onCancel);
+                modalEl.removeEventListener('hidden.bs.modal', onHidden);
+            };
+            const onInput = () => {
+                confirmBtn.disabled = input.value.trim().toUpperCase() !== 'DELETE';
+            };
+            const onConfirm = () => {
+                if (input.value.trim().toUpperCase() !== 'DELETE') return;
+                cleanup();
+                modal.hide();
+                resolve(true);
+            };
+            const onCancel = () => { cleanup(); resolve(false); };
+            // Covers the X, backdrop click and ESC - all count as a cancel.
+            const onHidden = () => { cleanup(); resolve(false); };
+
+            input.addEventListener('input', onInput);
+            confirmBtn.addEventListener('click', onConfirm);
+            cancelBtn?.addEventListener('click', onCancel);
+            modalEl.addEventListener('hidden.bs.modal', onHidden);
+            modal.show();
+            setTimeout(() => input.focus(), 200);
+        });
+    }
+
+    // Deletes whatever the checkbox selection covers, falling back to the paper
+    // shown in the preview when nothing is checked. Selection is the source of
+    // truth so a checkbox-only selection is not silently ignored.
+    async deleteSelectedReceivedPapers() {
+        const selected = Array.from(this.selectedInboxPaperIds || []);
+        const ids = selected.length > 0
+            ? selected
+            : (this.selectedReceivedPaperId ? [this.selectedReceivedPaperId] : []);
+
+        if (ids.length === 0) {
+            this.showToast('Select a paper to delete.', 'warning');
+            return;
+        }
+
+        const confirmed = await this.confirmBulkPaperDelete(ids.length);
+        if (!confirmed) return;
+
         try {
-            await this.apiCallWithAuth(`/api/received-papers/${id}`, { method: 'DELETE' }, 'deleteReceivedPaper');
-            toastManager.showSuccess('Paper deleted');
-            this.clearReceivedPaperPreview();
-            this.loadReceivedPapers();
+            const response = await this.apiCallWithAuth('/api/received-papers/bulk', {
+                method: 'DELETE',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ ids })
+            }, 'deleteSelectedReceivedPapers');
+
+            // Prune the deleted ids so the counter cannot stay inflated and
+            // leave the button in a stale state.
+            const deleted = new Set(ids.map(Number));
+            for (const id of deleted) this.selectedInboxPaperIds.delete(id);
+            if (deleted.has(Number(this.selectedReceivedPaperId))) {
+                this.selectedReceivedPaperId = null;
+            }
+
+            const removed = Number.isFinite(Number(response?.deletedCount)) ? Number(response.deletedCount) : ids.length;
+            toastManager.showSuccess(removed === 1 ? 'Paper deleted' : `${removed} papers deleted`);
+
+            if (this.selectedReceivedPaperId === null) {
+                this.clearReceivedPaperPreview();
+            }
+            this.updateInboxSelectionUI();
+            await this.loadReceivedPapers();
         } catch (error) {
             // Error already handled by apiCallWithAuth
         }
@@ -6386,7 +6448,9 @@ this.systems = [];
             this.selectedScanImages = queue;
             this.bulkScanResults = [];
             this.selectedScanImage = queue[0]?.dataUrl || null;
-            this.selectedInboxPaperIds = [];
+            // Must stay a Set: the Inbox calls .has() while rendering and .add()
+            // when a checkbox is ticked. Assigning [] here broke both.
+            this.selectedInboxPaperIds = new Set();
             this.selectedReceivedPaperId = null;
             this.currentOcrResult = null;
             this.detectedScannerLayout = null;

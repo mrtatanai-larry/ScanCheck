@@ -6145,6 +6145,60 @@ router.post('/received-papers', async (req, res) => {
     }
 });
 
+// Bulk delete. MUST stay declared above '/received-papers/:id' - Express
+// matches in declaration order, so otherwise ':id' would swallow the literal
+// "bulk" and the single-id handler would run with id = 'bulk'.
+//
+// Rows are removed before their images are unlinked. The single-id route below
+// does the reverse, which means a failed DB write there leaves an inbox row
+// pointing at a file that no longer exists. Leaking a file is recoverable;
+// a dangling row renders as a broken preview, so the safer order is used here.
+router.delete('/received-papers/bulk', authenticateToken, async (req, res) => {
+    try {
+        const RECEIVED_PAPER_DELETE_CAP = 50; // matches the client selection cap
+        const requested = Array.isArray(req.body?.ids) ? req.body.ids : [];
+        const ids = [...new Set(
+            requested
+                .map((value) => Number(value))
+                .filter((value) => Number.isInteger(value) && value > 0)
+        )];
+
+        if (ids.length === 0) {
+            return res.status(400).json({ success: false, error: 'No valid paper ids supplied.' });
+        }
+        if (ids.length > RECEIVED_PAPER_DELETE_CAP) {
+            return res.status(400).json({
+                success: false,
+                error: `Cannot delete more than ${RECEIVED_PAPER_DELETE_CAP} papers at once.`
+            });
+        }
+
+        await database.assertWritable();
+
+        const placeholders = ids.map(() => '?').join(', ');
+        // received_papers only has image_path; thumbnail_path/storage_path live
+        // on the scans table. deleteScanImageFiles skips absent fields, so
+        // selecting image_path alone is enough for it to unlink correctly.
+        const rows = await database.query(
+            `SELECT id, image_path FROM received_papers WHERE id IN (${placeholders})`,
+            ids
+        );
+
+        const result = await database.run(
+            `DELETE FROM received_papers WHERE id IN (${placeholders})`,
+            ids
+        );
+
+        // Only now that the rows are gone do we touch the filesystem.
+        await deleteScanImageFiles(rows);
+
+        return res.json({ success: true, deletedCount: result.changes || 0 });
+    } catch (error) {
+        console.error('[ReceivedPapers] bulk delete failed:', error.message);
+        return sendDatabaseWriteError(res, error);
+    }
+});
+
 router.delete('/received-papers/:id', authenticateToken, async (req, res) => {
     try {
         const { id } = req.params;
